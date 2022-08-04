@@ -1,0 +1,30 @@
+Changes in 0.3.4:
+=================
+.) Added anonymous classes in MainPanel.java as ActionListeners.
+.) Refactored MainPanel.
+.) Removed TextDisplayArea class.
+.) Moved all classes from default package to package structure.
+.) Decoupled all classes from JScan2052 in their constructors.
+
+Changes in 0.3.3:
+=================
+.) Removed some unused variables.
+.) Added Device2052 class, meant to become the access layer instead of writing to the serial port.
+
+Changes in 0.3.2:
+=================
+
+.) Abstraction to model: Isolated JSerialPort and Resourcebundles.
+.) Introduced an abstraction between JPanel and JScan2052 Panels.
+
+Changes in 0.3.1:
+=================
+
+.) Cleaned up all import-Statements, removed unnecessary imports.
+.) Changed javax.comm.* imports in JSerialPort.java to gnu.io imports.
+   Hence javax.comm-jar from Sun is no longer used, and has been replaced with
+   the implementation available from http://www.rxtx.org/, which seems to be
+   easier available to the public. Definitely not sure about this decision, may 
+   want to change that back again.
+.) Renamed trafficMonitor.java to TrafficMonitor.java.
+.) Added changes.txt to introduce a basic version-history.
