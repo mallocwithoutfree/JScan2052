@@ -106,35 +106,62 @@ public final class TrafficMonitor implements ScannerEventListener {
         });
     }
 
+    /** Runs on the I/O executor. The mode and device are re-read: either may have changed while queued. */
     private void handleHit(MonitorMode hitMode) {
         try {
+            Device2052 d = device.get();
+            if (d == null || mode != hitMode) {
+                return;
+            }
             if (hitMode == MonitorMode.SEARCH) {
-                captureSearchHit();
+                captureSearchHit(d);
             } else {
-                ChannelRecord current = device.get().currentChannel();
+                ChannelRecord current = d.currentChannel();
                 ui.execute(() -> log.append(current.toString()));
             }
         } catch (IOException e) {
             ui.execute(() -> log.append("Could not log transmission: " + e.getMessage()));
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
+        } catch (RuntimeException e) {
+            ui.execute(() -> log.append("Could not log transmission: " + e));
         } finally {
             hitInProgress.set(false);
         }
     }
 
-    private void captureSearchHit() throws IOException, InterruptedException {
+    private void captureSearchHit(Device2052 d) throws IOException, InterruptedException {
         Thread.sleep(settleDelay);
         if (mode != MonitorMode.SEARCH) {
             return;
         }
-        Device2052 d = device.get();
-        d.press(Key.ENTER);
-        ChannelRecord found = d.goToChannel(SCRATCH_CHANNEL);
-        if (!found.isEmpty()) {
-            ui.execute(() -> log.append("Found active frequency: " + found.frequency()));
+        try {
+            d.press(Key.ENTER);
+            ChannelRecord found = d.goToChannel(SCRATCH_CHANNEL);
+            if (!found.isEmpty()) {
+                ui.execute(() -> log.append("Found active frequency: " + found.frequency()));
+            }
+        } finally {
+            resumeSearch(d);
         }
-        d.writeChannel(SCRATCH_CHANNEL, Frequency.NONE);
-        d.press(Key.SEARCH);
+    }
+
+    /** Always attempted after a capture, as in 2007; if it fails the search is not running, so say so. */
+    private void resumeSearch(Device2052 d) {
+        try {
+            d.writeChannel(SCRATCH_CHANNEL, Frequency.NONE);
+            d.press(Key.SEARCH);
+        } catch (IOException e) {
+            String detail = e.getMessage();
+            try {
+                d.setSquelchMonitor(false);
+            } catch (IOException cleanup) {
+                detail += "; turning Squelch Monitor off also failed: " + cleanup.getMessage();
+            }
+            setMode(MonitorMode.OFF);
+            String message = "Search stopped: could not resume after a hit (" + detail
+                    + "). Check channel " + SCRATCH_CHANNEL + ".";
+            ui.execute(() -> log.append(message));
+        }
     }
 }

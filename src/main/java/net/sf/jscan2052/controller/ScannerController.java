@@ -11,6 +11,7 @@ import java.lang.System.Logger.Level;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.time.Duration;
 import java.util.EnumSet;
 import java.util.List;
@@ -30,6 +31,7 @@ import net.sf.jscan2052.model.scan2052.Frequency;
 import net.sf.jscan2052.model.scan2052.Key;
 import net.sf.jscan2052.model.scan2052.ScannerCommandException;
 import net.sf.jscan2052.model.scan2052.ScannerConnection;
+import net.sf.jscan2052.model.scan2052.ScannerEventListener;
 import net.sf.jscan2052.model.scan2052.SerialLink;
 import net.sf.jscan2052.model.scan2052.TrafficMonitor;
 
@@ -82,6 +84,8 @@ public final class ScannerController {
     private ScannerConnection connection;
     private volatile Device2052 device;
     private boolean scanning;
+    /** Keypad addresses banks 11-20. io-confined so a Shift press is seen by the digit queued after it. */
+    private boolean shifted;
     private Set<Bank> banks = EnumSet.allOf(Bank.class);
 
     public ScannerController(ScannerState state, ActivityLog log, Executor io, Executor ui,
@@ -103,7 +107,9 @@ public final class ScannerController {
             closeConnection();
             ScannerConnection candidate = null;
             try {
-                candidate = new ScannerConnection(linkFactory.create(settings), responseTimeout, traffic);
+                ConnectionListener listener = new ConnectionListener();
+                candidate = new ScannerConnection(linkFactory.create(settings), responseTimeout, listener);
+                listener.owner = candidate;
                 candidate.open();
                 Device2052 d = new Device2052(candidate);
                 d.press(Key.SCAN);
@@ -112,11 +118,13 @@ public final class ScannerController {
                 connection = candidate;
                 device = d;
                 banks = EnumSet.allOf(Bank.class);
+                shifted = false;
                 traffic.setMode(MonitorMode.OFF);
                 setScanning(true);
                 Set<Bank> all = EnumSet.copyOf(banks);
                 String description = candidate.describe();
                 ui.execute(() -> {
+                    state.setShifted(false);
                     state.setActiveBanks(all);
                     state.setConnected(true);
                     state.setStatus("Connected: " + description);
@@ -154,7 +162,9 @@ public final class ScannerController {
             run("Shift", d -> {
                 if (scanning) {
                     // In scan mode Shift only selects which banks the keypad toggles.
-                    ui.execute(() -> state.setShifted(!state.isShifted()));
+                    shifted = !shifted;
+                    boolean now = shifted;
+                    ui.execute(() -> state.setShifted(now));
                 } else {
                     d.press(Key.SHIFT);
                 }
@@ -174,7 +184,6 @@ public final class ScannerController {
 
     /** A digit key: toggles a bank in scan mode, otherwise sends the digit. */
     public void pressDigit(int digit) {
-        boolean shifted = state.isShifted();
         run("Key " + digit, d -> {
             stopSearchLogging(d);
             if (scanning) {
@@ -245,10 +254,20 @@ public final class ScannerController {
     public void backup(Path file, BackupService.Listener listener) {
         BackupService.Listener uiListener = onUi(listener);
         runLong("Backup", uiListener, d -> {
-            try (BufferedWriter out = Files.newBufferedWriter(file, StandardCharsets.US_ASCII)) {
-                BackupService.Summary s = backups.backup(d, out, uiListener);
+            // Write beside the target and move into place only when complete, so an
+            // aborted run never replaces a good backup with a partial one.
+            Path target = file.toAbsolutePath();
+            Path partial = Files.createTempFile(target.getParent(), ".jscan2052-", ".partial");
+            try {
+                BackupService.Summary s;
+                try (BufferedWriter out = Files.newBufferedWriter(partial, StandardCharsets.US_ASCII)) {
+                    s = backups.backup(d, out, uiListener);
+                }
+                Files.move(partial, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
                 report(uiListener, "Backup to " + file.getFileName() + " complete: " + s.saved() + " saved, "
                         + s.skipped() + " empty, " + s.failed() + " failed");
+            } finally {
+                Files.deleteIfExists(partial);
             }
         });
     }
@@ -295,6 +314,9 @@ public final class ScannerController {
 
     private void setScanning(boolean value) {
         scanning = value;
+        if (!value) {
+            shifted = false;
+        }
         ui.execute(() -> {
             state.setScanning(value);
             if (!value) {
@@ -356,6 +378,39 @@ public final class ScannerController {
 
     private void post(String message) {
         ui.execute(() -> log.append(message));
+    }
+
+    /**
+     * Forwards scanner events to the traffic monitor; when the link fails, also
+     * closes it, unless a newer connection has replaced it in the meantime.
+     */
+    private final class ConnectionListener implements ScannerEventListener {
+        private volatile ScannerConnection owner;
+
+        @Override
+        public void squelchOpened() {
+            traffic.squelchOpened();
+        }
+
+        @Override
+        public void squelchClosed() {
+            traffic.squelchClosed();
+        }
+
+        @Override
+        public void unsolicitedLine(String line) {
+            traffic.unsolicitedLine(line);
+        }
+
+        @Override
+        public void connectionLost(IOException cause) {
+            traffic.connectionLost(cause);
+            io.execute(() -> {
+                if (connection != null && connection == owner) {
+                    closeConnection();
+                }
+            });
+        }
     }
 
     private BackupService.Listener onUi(BackupService.Listener listener) {

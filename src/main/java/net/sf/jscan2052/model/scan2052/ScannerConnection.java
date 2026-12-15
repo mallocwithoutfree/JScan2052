@@ -46,6 +46,8 @@ public final class ScannerConnection implements AutoCloseable {
     private final BlockingQueue<Incoming> responses = new LinkedBlockingQueue<>();
     private volatile boolean awaitingResponse;
     private volatile IOException failure;
+    /** Set when a request timed out: its reply may still be on the way. Guarded by requestLock. */
+    private boolean replyMayBeLate;
 
     public ScannerConnection(SerialLink link, Duration timeout, ScannerEventListener listener) {
         this.link = Objects.requireNonNull(link, "link");
@@ -70,17 +72,27 @@ public final class ScannerConnection implements AutoCloseable {
     public String request(String command) throws IOException {
         requestLock.lock();
         try {
+            if (replyMayBeLate) {
+                // The protocol has no request ids. Give a late reply to the timed-out
+                // command one more timeout to arrive and be discarded as unsolicited,
+                // so it cannot be taken as this command's answer.
+                Thread.sleep(timeout);
+                replyMayBeLate = false;
+            }
+            responses.clear();
             IOException failed = failure;
             if (failed != null) {
                 throw new IOException("Connection lost: " + failed.getMessage(), failed);
             }
-            responses.clear();
             awaitingResponse = true;
             link.writeLine(command);
             Incoming incoming = responses.poll(timeout.toMillis(), TimeUnit.MILLISECONDS);
             return switch (incoming) {
-                case null -> throw new IOException(
-                        "No response to '" + command + "' within " + timeout.toMillis() + " ms");
+                case null -> {
+                    replyMayBeLate = true;
+                    throw new IOException(
+                            "No response to '" + command + "' within " + timeout.toMillis() + " ms");
+                }
                 case Line line -> line.text();
                 case Failure f -> throw new IOException("Connection lost: " + f.cause().getMessage(), f.cause());
             };

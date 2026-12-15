@@ -41,6 +41,11 @@ public final class FakeScannerLink implements SerialLink {
         return this;
     }
 
+    public FakeScannerLink answering() {
+        this.silent = false;
+        return this;
+    }
+
     public void emit(String line) {
         lineSink.accept(line);
     }

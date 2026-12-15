@@ -53,6 +53,8 @@ Command syntax is from the PRO-2052 owner's manual, PC control section, pp.46-51
 
 Search logging uses channel 999 as scratch space and overwrites it.
 
+The protocol has no request ids. After a command times out, the next command waits one more timeout (1.5 s) so a late reply is discarded rather than taken as its answer; a reply later than that can still be misattributed.
+
 ## Screenshots
 
 ### Front Panel

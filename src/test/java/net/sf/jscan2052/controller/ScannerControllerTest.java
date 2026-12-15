@@ -5,23 +5,29 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneOffset;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Deque;
 import java.util.EnumSet;
 import java.util.List;
 import java.util.concurrent.Executor;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 import net.sf.jscan2052.controller.ScannerController.SearchDirection;
 import net.sf.jscan2052.model.ActivityLog;
 import net.sf.jscan2052.model.AppSettings;
 import net.sf.jscan2052.model.MonitorMode;
 import net.sf.jscan2052.model.ScannerState;
+import net.sf.jscan2052.model.scan2052.BackupService;
 import net.sf.jscan2052.model.scan2052.Bank;
 import net.sf.jscan2052.model.scan2052.FakeScannerLink;
 import net.sf.jscan2052.model.scan2052.Key;
@@ -181,8 +187,122 @@ class ScannerControllerTest {
         link.fail(new IOException("unplugged"));
         assertFalse(state.isConnected());
         assertEquals(MonitorMode.OFF, state.getMonitorMode());
+        assertTrue(log.entries().stream().anyMatch(e -> e.contains("Connection lost: unplugged")));
         controller.pressKey(Key.SCAN);
-        assertTrue(log.entries().getLast().contains("unplugged"), log.entries().getLast());
+        assertTrue(log.entries().getLast().contains("not connected"), log.entries().getLast());
+    }
+
+    @Test
+    void aFailedCaptureStillClearsTheScratchChannelAndResumesTheSearch() {
+        link.respond("KEY04", "NG");
+        controller.startSearch(SearchDirection.UP, 430, 470);
+        link.clearSent();
+        link.emit("+");
+        assertEquals(List.of("KEY04", "PM999 00000000", "KEY09"), link.sent());
+        assertEquals(MonitorMode.SEARCH, state.getMonitorMode());
+    }
+
+    @Test
+    void aFailedResumeEndsSearchModeAndSaysSo() {
+        link.respond("MA999", "C999 F04512500");
+        controller.startSearch(SearchDirection.UP, 430, 470);
+        link.respond("PM999 00000000", "ERR");
+        link.emit("+");
+        assertEquals(MonitorMode.OFF, state.getMonitorMode());
+        assertTrue(log.entries().stream().anyMatch(e -> e.contains("Search stopped")), log.entries().toString());
+    }
+
+    @Test
+    void shiftIsSeenByADigitQueuedRightBehindIt() {
+        QueuedExecutor io = new QueuedExecutor();
+        FakeScannerLink fresh = new FakeScannerLink();
+        ScannerController c = new ScannerController(new ScannerState(), log, io, DIRECT, settings -> fresh,
+                Duration.ofMillis(100), Duration.ZERO, sounds::add);
+        c.connect(new AppSettings("/dev/cu.fake", 19200, ""));
+        io.runAll();
+        c.pressKey(Key.SHIFT);
+        c.pressDigit(3);
+        io.runAll();
+        assertEquals("SB ABCDEFGHIJKLNOPQRST", fresh.sent().getLast());
+    }
+
+    @Test
+    void aLostLinkIsClosed() {
+        link.fail(new IOException("unplugged"));
+        assertTrue(link.isClosed());
+    }
+
+    @Test
+    void aHitQueuedAfterCloseIsDropped() {
+        QueuedExecutor io = new QueuedExecutor();
+        FakeScannerLink fresh = new FakeScannerLink();
+        ScannerController c = new ScannerController(new ScannerState(), log, io, DIRECT, settings -> fresh,
+                Duration.ofMillis(100), Duration.ZERO, sounds::add);
+        c.connect(new AppSettings("/dev/cu.fake", 19200, ""));
+        c.startMonitor();
+        io.runAll();
+        fresh.clearSent();
+        c.close();
+        fresh.emit("+");
+        io.runAll();
+        assertTrue(fresh.sent().isEmpty(), fresh.sent().toString());
+    }
+
+    @Test
+    void anAbortedBackupLeavesThePreviousFileIntact(@TempDir Path dir) throws IOException {
+        Path file = dir.resolve("backup.txt");
+        Files.writeString(file, "C001 F04625000\n");
+        link.respond("PM005", null).fallback(command -> command.startsWith("PM")
+                ? "C" + command.substring(2) + " F00000000" : "OK");
+        controller.backup(file, NO_PROGRESS);
+        assertEquals("C001 F04625000\n", Files.readString(file));
+        assertTrue(log.entries().getLast().contains("Backup failed"), log.entries().getLast());
+        try (var leftovers = Files.list(dir)) {
+            assertEquals(1, leftovers.count(), "partial file must be removed");
+        }
+    }
+
+    @Test
+    void aCompletedBackupReplacesTheFile(@TempDir Path dir) throws IOException {
+        Path file = dir.resolve("backup.txt");
+        Files.writeString(file, "old\n");
+        link.fallback(command -> {
+            if (command.startsWith("PM")) {
+                return command.equals("PM001") ? "C001 F04625000" : "C" + command.substring(2) + " F00000000";
+            }
+            if (command.startsWith("PC ")) {
+                return "PC " + command.charAt(3) + "000";
+            }
+            return "OK";
+        });
+        controller.backup(file, NO_PROGRESS);
+        assertTrue(Files.readString(file).startsWith("C001 F04625000"), Files.readString(file));
+    }
+
+    private static final BackupService.Listener NO_PROGRESS = new BackupService.Listener() {
+        @Override
+        public void progress(int done, int total) {
+        }
+
+        @Override
+        public void message(String text) {
+        }
+    };
+
+    /** Holds tasks until the test runs them, to model a busy I/O thread. */
+    private static final class QueuedExecutor implements Executor {
+        private final Deque<Runnable> tasks = new ArrayDeque<>();
+
+        @Override
+        public void execute(Runnable task) {
+            tasks.add(task);
+        }
+
+        void runAll() {
+            while (!tasks.isEmpty()) {
+                tasks.poll().run();
+            }
+        }
     }
 
     @Test

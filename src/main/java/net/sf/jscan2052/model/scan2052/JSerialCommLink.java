@@ -6,6 +6,7 @@
 package net.sf.jscan2052.model.scan2052;
 
 import java.io.IOException;
+import java.lang.System.Logger.Level;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.List;
@@ -28,6 +29,7 @@ public final class JSerialCommLink implements SerialLink {
     /** Bit rates the PRO-2052 supports. */
     public static final List<Integer> SUPPORTED_BAUD_RATES = List.of(2400, 4800, 9600, 19200);
 
+    private static final System.Logger LOG = System.getLogger(JSerialCommLink.class.getName());
     private static final int READ_TIMEOUT_MS = 200;
     private static final byte[] TERMINATOR = {'\r'};
 
@@ -99,7 +101,12 @@ public final class JSerialCommLink implements SerialLink {
                 return;
             }
             for (String line : assembler.feed(buffer, n)) {
-                lineSink.accept(line);
+                try {
+                    lineSink.accept(line);
+                } catch (RuntimeException e) {
+                    // A handler bug must not kill the only reader and leave the link silently dead.
+                    LOG.log(Level.ERROR, "Handler failed for line '" + line + "'", e);
+                }
             }
         }
     }

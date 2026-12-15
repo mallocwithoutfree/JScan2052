@@ -90,6 +90,35 @@ class ConnectionTest {
     }
 
     @Test
+    void aLateReplyToATimedOutCommandDoesNotAnswerTheNextOne() throws Exception {
+        link.silent();
+        assertThrows(IOException.class, () -> connection.request("KEY00"));
+        // KEY00's reply turns up 30 ms after the timeout; the next command's own
+        // reply comes 20 ms after it is written.
+        link.answering().fallback(command -> {
+            Thread.ofVirtual().start(() -> {
+                sleep(20);
+                link.emit("reply to " + command);
+            });
+            return null;
+        });
+        Thread.ofVirtual().start(() -> {
+            sleep(30);
+            link.emit("OK");
+        });
+        assertEquals("reply to MA", connection.request("MA"));
+        assertEquals(List.of("unsolicited:OK"), events);
+    }
+
+    private static void sleep(long millis) {
+        try {
+            Thread.sleep(millis);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    @Test
     void linkFailureFailsLaterRequestsAndNotifies() {
         link.fail(new IOException("unplugged"));
         assertEquals(List.of("lost"), events);
