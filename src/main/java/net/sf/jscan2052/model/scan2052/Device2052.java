@@ -1,182 +1,114 @@
+/*
+ * JScan2052 - Copyright (c) 2007-2026 mallocwithoutfree and contributors.
+ * Licensed under the GNU General Public License, version 2 or (at your option)
+ * any later version. See LICENSE.
+ */
 package net.sf.jscan2052.model.scan2052;
 
-import java.util.Enumeration;
-import java.util.Hashtable;
+import java.io.IOException;
+import java.util.Objects;
+import java.util.Set;
 
-import net.sf.jscan2052.model.ModelService;
+/**
+ * Typed PRO-2052 command set. Command syntax is from the manual (pp.47-51).
+ * Response formats are not in the manual; they come from the 2007 code.
+ *
+ * <p>Every method blocks for one round trip and must not be called on the
+ * Swing event thread.
+ */
+public final class Device2052 {
 
-public class Device2052 {
-	
-	private boolean currentlyScanning = false;
-	private boolean currentlyShifted  = false;
-	private Hashtable scanBankHashTable = null;
+    /** Responses the scanner uses to reject a command. */
+    private static final Set<String> ERROR_RESPONSES = Set.of("ERR", "NG", "ORER");
 
-public void init() {
-	getSerialPort().sendTextToPort(getJScan2052Property("scanCommand"));
-	getSerialPort().readIncoming();
-	getSerialPort().sendTextToPort(getJScan2052Property("scanBankCommand")  + " ABCDEFGHIJKLMNOPQRST");
-	getSerialPort().readIncoming();
-	getSerialPort().sendTextToPort(getJScan2052Property("squelchMonOffString"));
-	getSerialPort().readIncoming();
-	
-	AudioPlayer ap = new AudioPlayer();
-	ap.play(ModelService.SINGLETON.getSerialPortProperties().getString("defaultSound"));
-}
+    private final ScannerConnection connection;
 
-public String toggleScanBank(String bankStr) {
-	String scanBankCode = new String();
-	String hashKey = new String();
-	String hashBoolVal = new String();
-	if (getScanBankHashTable().get(bankStr).equals("1")) {
-		getScanBankHashTable().put(bankStr, "0");
-	} else {
-		getScanBankHashTable().put(bankStr, "1");
-	}
-	Enumeration enumer = scanBankHashTable.keys();
-	while( enumer.hasMoreElements() ){
-		hashKey = (String) enumer.nextElement();
-		hashBoolVal = (String) scanBankHashTable.get(hashKey);
-		if (hashBoolVal.equals("1")) {
-			scanBankCode = scanBankCode + hashKey;
-		}
-	}
-	return scanBankCode;
-}
+    public Device2052(ScannerConnection connection) {
+        this.connection = Objects.requireNonNull(connection, "connection");
+    }
 
-public String sendSearchCommand() {
-	getSerialPort().sendTextToPort(getJScan2052Property("searchCommand"));
-	return getSerialPort().readIncoming();
-}
+    public String describe() {
+        return connection.describe();
+    }
 
-public String sendHoldCommand() {
-	getSerialPort().sendTextToPort(getJScan2052Property("holdCommand"));
-	return getSerialPort().readIncoming();
-}
+    public void press(Key key) throws IOException {
+        command(key.command());
+    }
 
-public String sendManualCommand() {
-	getSerialPort().sendTextToPort(getJScan2052Property("manualCommand"));
-	return getSerialPort().readIncoming();
-}
+    /** {@code KEY02 #}: a digit key. */
+    public void pressDigit(int digit) throws IOException {
+        if (digit < 0 || digit > 9) {
+            throw new IllegalArgumentException("Not a digit: " + digit);
+        }
+        command("KEY02 " + digit);
+    }
 
-public String sendLimitCommand() {
-	getSerialPort().sendTextToPort(getJScan2052Property("limitCommand"));
-	return getSerialPort().readIncoming();
-}
+    /** {@code SB x}: selects which banks are scanned. */
+    public void selectBanks(Set<Bank> banks) throws IOException {
+        if (banks.isEmpty()) {
+            throw new IllegalArgumentException("At least one bank must be selected");
+        }
+        command("SB " + Bank.selectionCode(banks));
+    }
 
-public String sendDelayCommand() {
-	getSerialPort().sendTextToPort(getJScan2052Property("delayCommand"));
-	return getSerialPort().readIncoming();
-}
+    /** {@code QUN} / {@code QUF}: Squelch Monitor, which makes the scanner send {@code +} and {@code -}. */
+    public void setSquelchMonitor(boolean on) throws IOException {
+        command(on ? "QUN" : "QUF");
+    }
 
-public String sendShiftCommand() {
-	getSerialPort().sendTextToPort(getJScan2052Property("shiftCommand"));
-	return getSerialPort().readIncoming();
-}
+    /** {@code MA}: the current channel. */
+    public ChannelRecord currentChannel() throws IOException {
+        return channel("MA");
+    }
 
-public String sendSkipCommand() {
-	getSerialPort().sendTextToPort(getJScan2052Property("skipCommand"));
-	return getSerialPort().readIncoming();
-}
+    /** {@code MA###}: goes to a channel; only an error response fails. */
+    public void selectChannel(int channel) throws IOException {
+        command("MA" + channelDigits(channel));
+    }
 
-public String sendDataCommand() {
-	getSerialPort().sendTextToPort(getJScan2052Property("dataCommand"));
-	return getSerialPort().readIncoming();
-}
+    /** {@code MA###}: goes to a channel and returns it. */
+    public ChannelRecord goToChannel(int channel) throws IOException {
+        return channel("MA" + channelDigits(channel));
+    }
 
-public String sendSpeedCommand() {
-	getSerialPort().sendTextToPort(getJScan2052Property("speedCommand"));
-	return getSerialPort().readIncoming();
-}
+    /** {@code PM###}: reads a channel's stored frequency. */
+    public ChannelRecord readChannel(int channel) throws IOException {
+        return channel("PM" + channelDigits(channel));
+    }
 
-public String sendScanCommand() {
-	getSerialPort().sendTextToPort(getJScan2052Property("scanCommand"));
-	return getSerialPort().readIncoming();
-}
+    /** {@code PM### ########}: stores a frequency in a channel; returns the scanner's echo. */
+    public String writeChannel(int channel, Frequency frequency) throws IOException {
+        return command("PM" + channelDigits(channel) + " " + frequency.toWire());
+    }
 
-public String sendTrunkCommand() {
-	getSerialPort().sendTextToPort(getJScan2052Property("trunkCommand"));
-	return getSerialPort().readIncoming();
-}
+    /** {@code LL########} and {@code LU########}: limit-search range. */
+    public void setSearchLimits(Frequency lower, Frequency upper) throws IOException {
+        command("LL" + lower.toWire());
+        command("LU" + upper.toWire());
+    }
 
-public String sendSvcCommand() {
-	getSerialPort().sendTextToPort(getJScan2052Property("svcCommand"));
-	return getSerialPort().readIncoming();
-}
+    /**
+     * Sends a raw command line and returns the response. Used for backup and
+     * restore, which replay lines verbatim. Error responses throw.
+     */
+    public String command(String line) throws IOException {
+        String response = connection.request(line);
+        if (ERROR_RESPONSES.contains(response)) {
+            throw new ScannerCommandException(line, response);
+        }
+        return response;
+    }
 
-public String sendEnterCommand() {
-	getSerialPort().sendTextToPort(getJScan2052Property("enterCommand"));
-	return getSerialPort().readIncoming();
-}
+    private ChannelRecord channel(String command) throws IOException {
+        String response = command(command);
+        return ChannelRecord.parse(response)
+                .orElseThrow(() -> new ScannerCommandException(command, response));
+    }
 
-public String sendDecimalCommand() {
-	getSerialPort().sendTextToPort(getJScan2052Property("decimalCommand"));
-	return getSerialPort().readIncoming();
-}
-
-public String setSquelchMonitorOff() {
-	getSerialPort().sendTextToPort(getJScan2052Property("squelchMonOffString"));
-	return getSerialPort().readIncoming();
-}
-
-public String setSquelchMonitorOn() {
-	getSerialPort().sendTextToPort(getJScan2052Property("squelchMonOnString"));
-	return getSerialPort().readIncoming();
-}
-
-public String sendStringToDevice(String aCommandString) {
-	getSerialPort().sendTextToPort(aCommandString);
-	return getSerialPort().readIncoming();
-}
-
-private String getJScan2052Property(String aPropertyString) {
-	return ModelService.SINGLETON.getJScan2052Properties().getString(aPropertyString);
-}
-
-private JSerialPort getSerialPort() {
-	return ModelService.SINGLETON.getSerialPort();
-}
-
-public boolean isCurrentlyScanning() {
-	return this.currentlyScanning;
-}
-
-public void setCurrentlyScanning(boolean b) {
-	this.currentlyScanning = b;
-}
-
-public boolean isCurrentlyShifted() {
-	return this.currentlyShifted;
-}
-
-public void setCurrentlyShifted(boolean b) {
-	this.currentlyShifted = b;
-}
-
-public Hashtable getScanBankHashTable() {
-	if (this.scanBankHashTable == null) {
-		this.scanBankHashTable = new Hashtable();
-		this.scanBankHashTable.put("A", "1");
-		this.scanBankHashTable.put("B", "1");
-		this.scanBankHashTable.put("C", "1");
-		this.scanBankHashTable.put("D", "1");
-		this.scanBankHashTable.put("E", "1");
-		this.scanBankHashTable.put("F", "1");
-		this.scanBankHashTable.put("G", "1");
-		this.scanBankHashTable.put("H", "1");
-		this.scanBankHashTable.put("I", "1");
-		this.scanBankHashTable.put("J", "1");
-		this.scanBankHashTable.put("K", "1");
-		this.scanBankHashTable.put("L", "1");
-		this.scanBankHashTable.put("M", "1");
-		this.scanBankHashTable.put("N", "1");
-		this.scanBankHashTable.put("O", "1");
-		this.scanBankHashTable.put("P", "1");
-		this.scanBankHashTable.put("Q", "1");
-		this.scanBankHashTable.put("R", "1");
-		this.scanBankHashTable.put("S", "1");
-		this.scanBankHashTable.put("T", "1");
-	}
-	return this.scanBankHashTable;
-}
-
+    private static String channelDigits(int channel) {
+        if (channel < 0 || channel > 999) {
+            throw new IllegalArgumentException("Channel out of range: " + channel);
+        }
+        return String.format("%03d", channel);
+    }
 }

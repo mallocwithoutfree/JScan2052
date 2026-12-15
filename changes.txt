@@ -1,3 +1,45 @@
+Changes in 0.4.0:
+=================
+Build and platform
+.) Maven build (Java 25), runnable jar with dependencies. Replaces the Makefile.
+.) jSerialComm replaces javax.comm/RXTX, neither of which exists for current macOS.
+.) Serial settings reduced to port and bit rate; 8N1/no flow control is fixed by the scanner.
+.) Port, bit rate and connect sound are chosen in Preferences and saved.
+.) The app starts without a scanner and shows the connection state instead of exiting.
+
+Serial layer fixes
+.) A single reader thread frames lines. Before, a new BufferedReader per read discarded
+   whatever it had read ahead, and the output stream was closed after every command.
+.) One command on the wire at a time; "+"/"-" squelch lines can no longer be taken
+   as the answer to a command (TrafficMonitor and the UI used to read the same stream).
+.) Commands time out instead of hanging; ERR/NG/ORER responses are reported.
+.) A failed port read is reported as a lost connection.
+
+MVC, completed
+.) ModelService/UiManager singletons and AbstractJScan2052Panel removed. Views observe
+   ScannerState/ActivityLog and call ScannerController; Device2052 is the typed command set.
+.) All scanner I/O moved off the Swing event thread; the UI no longer freezes.
+.) Protocol commands moved from JScan2052Strings.properties into Key/Device2052.
+.) Layout managers replace absolute positioning; LabelGlassPane, TextDisplayArea, file
+   chooser and file filter classes replaced by standard components.
+
+Behaviour fixes
+.) Monitoring started on the Frequency Logger tab survives key presses on the Main tab,
+   and its buttons always reflect the real state. Search logging still stops on any key.
+.) Search, Limit and SVC leave scan mode, so digit keys send digits instead of toggling banks.
+.) "SFT" shows while Shift selects banks 11-20; the last selected bank cannot be turned off.
+.) SB bank codes are sent in bank order (was Hashtable order).
+.) Lower >= upper search limit is reported instead of silently ignored.
+.) Logged frequencies are parsed, not cut at fixed columns (substring(10,15) read one
+   character past the 8-digit field), and every log line is timestamped.
+.) Backup skips empty search-skip slots; backup/restore show one progress bar and a summary,
+   restore asks for confirmation; old backup files restore unchanged.
+.) Connect sound plays asynchronously (startup used to block until it finished).
+
+Tests
+.) Unit tests for protocol types, connection, device commands, backup/restore and the
+   controller. tools/fake2052.py emulates the scanner on a pty for end-to-end testing.
+
 Changes in 0.3.4:
 =================
 .) Added anonymous classes in MainPanel.java as ActionListeners.

@@ -1,215 +1,173 @@
+/*
+ * JScan2052 - Copyright (c) 2007-2026 mallocwithoutfree and contributors.
+ * Licensed under the GNU General Public License, version 2 or (at your option)
+ * any later version. See LICENSE.
+ */
 package net.sf.jscan2052.ui.main;
 
 import java.awt.BorderLayout;
-import java.awt.Container;
-import java.awt.Dimension;
-import java.awt.event.ActionEvent;
-import java.awt.event.ActionListener;
-import java.awt.event.InputEvent;
+import java.awt.Desktop;
+import java.awt.Toolkit;
 import java.awt.event.KeyEvent;
+import java.awt.event.WindowAdapter;
+import java.awt.event.WindowEvent;
+import java.lang.System.Logger.Level;
+import java.time.Clock;
+import java.time.Duration;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.prefs.BackingStoreException;
+import java.util.prefs.Preferences;
 
 import javax.swing.JFrame;
 import javax.swing.JMenu;
 import javax.swing.JMenuBar;
 import javax.swing.JMenuItem;
-import javax.swing.JPanel;
+import javax.swing.JOptionPane;
 import javax.swing.JTabbedPane;
 import javax.swing.KeyStroke;
+import javax.swing.SwingUtilities;
 import javax.swing.UIManager;
-import javax.swing.event.ChangeEvent;
-import javax.swing.event.ChangeListener;
+import javax.swing.UnsupportedLookAndFeelException;
+import javax.swing.WindowConstants;
 
-import net.sf.jscan2052.model.ModelService;
-import net.sf.jscan2052.ui.about.AboutBox;
-import net.sf.jscan2052.ui.preferences.PrefPane;
+import net.sf.jscan2052.controller.ScannerController;
+import net.sf.jscan2052.model.ActivityLog;
+import net.sf.jscan2052.model.AppSettings;
+import net.sf.jscan2052.model.ScannerState;
+import net.sf.jscan2052.model.scan2052.AudioPlayer;
+import net.sf.jscan2052.model.scan2052.JSerialCommLink;
+import net.sf.jscan2052.ui.Strings;
+import net.sf.jscan2052.ui.about.AboutDialog;
+import net.sf.jscan2052.ui.preferences.PreferencesDialog;
 
-/**
- * JScan2052.java
- * JScan2052
- *
- * Copyright (c) 2007 mallocwithoutfree.
- * 
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License
- * along with this program; if not, write to the Free Software
- * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
- */
+/** Main window and application entry point. Wires model, controller and views. */
+public final class JScan2052 extends JFrame {
 
-public class JScan2052 extends JFrame {
+    private static final System.Logger LOG = System.getLogger(JScan2052.class.getName());
+    private static final Preferences PREFS = Preferences.userNodeForPackage(JScan2052.class);
+    private static final Duration RESPONSE_TIMEOUT = Duration.ofMillis(1500);
+    private static final Duration SETTLE_DELAY = Duration.ofMillis(150);
 
-	private JTabbedPane jTabbedPane = null;
-	private JPanel jMainControlPanel = null;
-	private JPanel jFreqLogPanel = null;
-	private JPanel jBackupPanel = null;
-	private static LabelGlassPane glass = null;
+    private final ExecutorService io = Executors.newSingleThreadExecutor(
+            runnable -> Thread.ofPlatform().name("scanner-io").daemon(true).unstarted(runnable));
+    private final ScannerController controller;
+    private AppSettings settings;
 
-	private static final int FRONT_PANEL_PANE = 0;
-	private static final int FREQ_LOG_PANE = 1;
-	private static final int BACKUP_PANEL_PANE = 2;
-	
-	protected AboutBox aboutBox;
-	protected PrefPane prefs = new PrefPane();
-	protected JMenu fileMenu; 
-	private Container cp = null;
+    private JScan2052(AppSettings settings) {
+        super(Strings.get("frameConstructor"));
+        this.settings = settings;
+        ScannerState state = new ScannerState();
+        ActivityLog log = new ActivityLog(Clock.systemDefaultZone());
+        controller = new ScannerController(state, log, io, SwingUtilities::invokeLater,
+                s -> new JSerialCommLink(s.portPath(), s.baudRate()),
+                RESPONSE_TIMEOUT, SETTLE_DELAY, AudioPlayer::play);
 
-public JScan2052 () {
-	super("");
+        JTabbedPane tabs = new JTabbedPane();
+        tabs.addTab(Strings.get("mainString"), new MainPanel(state, controller));
+        tabs.addTab(Strings.get("freqLogString"), new FreqPanel(state, log, controller));
+        tabs.addTab(Strings.get("backupString"), new BackupPanel(state, controller));
+        getContentPane().add(tabs, BorderLayout.CENTER);
+        getContentPane().add(new StatusBar(state), BorderLayout.SOUTH);
+        installMenus();
 
-    try {
-        UIManager.setLookAndFeel(
-			UIManager.getSystemLookAndFeelClassName());
-			//"com.sun.java.swing.plaf.windows.WindowsLookAndFeel");
-    } catch (Exception e) { }
+        setDefaultCloseOperation(WindowConstants.DO_NOTHING_ON_CLOSE);
+        addWindowListener(new WindowAdapter() {
+            @Override
+            public void windowClosing(WindowEvent e) {
+                quit();
+            }
+        });
+        pack();
+        setMinimumSize(getSize());
+        setLocationByPlatform(true);
+    }
 
-	JMenuBar mb = new JMenuBar();
-	JMenu helpMenu = new JMenu (ModelService.SINGLETON.getJScan2052Properties().getString("helpString"));
-	JMenu fileMenu = new JMenu(ModelService.SINGLETON.getJScan2052Properties().getString("fileString"));
+    /**
+     * On macOS, About, Preferences and Quit go in the application menu; other
+     * platforms get them in File and Help.
+     */
+    private void installMenus() {
+        Desktop desktop = Desktop.isDesktopSupported() ? Desktop.getDesktop() : null;
+        boolean appMenu = desktop != null && desktop.isSupported(Desktop.Action.APP_PREFERENCES);
+        if (appMenu) {
+            desktop.setAboutHandler(e -> showAbout());
+            desktop.setPreferencesHandler(e -> showPreferences());
+            desktop.setQuitHandler((e, response) -> {
+                quit();
+                response.performQuit();
+            });
+            return;
+        }
+        int shortcut = Toolkit.getDefaultToolkit().getMenuShortcutKeyMaskEx();
+        JMenu file = new JMenu(Strings.get("fileString"));
+        JMenuItem prefs = new JMenuItem(Strings.get("prefsString"));
+        prefs.setAccelerator(KeyStroke.getKeyStroke(KeyEvent.VK_COMMA, shortcut));
+        prefs.addActionListener(e -> showPreferences());
+        file.add(prefs);
+        file.addSeparator();
+        JMenuItem exit = new JMenuItem(Strings.get("exitString"));
+        exit.setAccelerator(KeyStroke.getKeyStroke(KeyEvent.VK_Q, shortcut));
+        exit.addActionListener(e -> quit());
+        file.add(exit);
 
+        JMenu help = new JMenu(Strings.get("helpString"));
+        JMenuItem about = new JMenuItem(Strings.get("aboutString"));
+        about.addActionListener(e -> showAbout());
+        help.add(about);
 
-	JMenuItem prefsItem = new JMenuItem(ModelService.SINGLETON.getJScan2052Properties().getString("prefsString"));
-	prefsItem.setAccelerator(KeyStroke.getKeyStroke(KeyEvent.VK_P, InputEvent.CTRL_MASK));
-	fileMenu.add(prefsItem);
-	prefsItem.addActionListener(new ActionListener() {
-		public void actionPerformed(ActionEvent event) {
-			preferences(event);
-		}
-	});
-	
-	JMenuItem exitItem = new JMenuItem(ModelService.SINGLETON.getJScan2052Properties().getString("exitString"));
-	exitItem.setAccelerator(KeyStroke.getKeyStroke(KeyEvent.VK_X, InputEvent.CTRL_MASK));
-	fileMenu.add(exitItem);
-	exitItem.addActionListener(new ActionListener() {
-		public void actionPerformed(ActionEvent event) {
-			System.exit(0);
-		}
-	});
+        JMenuBar bar = new JMenuBar();
+        bar.add(file);
+        bar.add(help);
+        setJMenuBar(bar);
+    }
 
-	JMenuItem aboutItem = new JMenuItem(ModelService.SINGLETON.getJScan2052Properties().getString("aboutString"));
-	aboutItem.setAccelerator(KeyStroke.getKeyStroke(KeyEvent.VK_A, InputEvent.CTRL_MASK));
-	helpMenu.add(aboutItem);
-			
-	aboutItem.addActionListener(new ActionListener() {
-		public void actionPerformed(ActionEvent event) {
-			if (aboutBox == null) {
-				aboutBox = new AboutBox();
-			}
-			about(event);
-		}
-	});
-	
-	mb.add(fileMenu, BorderLayout.NORTH);
-	mb.add(helpMenu, BorderLayout.NORTH);
-	setJMenuBar(mb);
+    private void showAbout() {
+        new AboutDialog(this).setVisible(true);
+    }
 
-	cp = getContentPane();
-	cp.add(getJTabbedPane());
-	setSize(new Dimension(570, 330));
-	setTitle("JScan 2052");
-	
-	// Start scanning and set everything to a known state
-	//System.out.println(stringResbundle.getString("scanString") + " On");
-	ModelService.SINGLETON.getDevice2052();
-}
+    private void showPreferences() {
+        new PreferencesDialog(this, settings, chosen -> {
+            settings = chosen;
+            try {
+                chosen.save(PREFS);
+            } catch (BackingStoreException e) {
+                LOG.log(Level.WARNING, "Could not save preferences", e);
+                JOptionPane.showMessageDialog(this, "Settings apply now but could not be saved: "
+                        + e.getMessage(), getTitle(), JOptionPane.WARNING_MESSAGE);
+            }
+            controller.connect(chosen);
+        }).setVisible(true);
+    }
 
-public void about(ActionEvent e) {
-	aboutBox.setResizable(false);
-	aboutBox.setVisible(true);
-	aboutBox.show();
-}
+    private void quit() {
+        controller.close();
+        io.shutdown();
+        try {
+            if (!io.awaitTermination(2, TimeUnit.SECONDS)) {
+                LOG.log(Level.WARNING, "Scanner I/O did not stop within 2 s");
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+        dispose();
+        System.exit(0);
+    }
 
-public void preferences(ActionEvent e) {
-	prefs.setResizable(false);
-	prefs.setVisible(true);
-	prefs.show();
-}
-
-public void quit(ActionEvent e) {	
-	System.exit(0);
-}
-
-/**
- * This method initializes jTabbedPane	
- * 	
- * @return javax.swing.JTabbedPane	
- */
-private JTabbedPane getJTabbedPane() {
-	if (jTabbedPane == null) {
-		jTabbedPane = new JTabbedPane();
-		jTabbedPane.setSize(new Dimension(570, 330));
-		jTabbedPane.addTab(ModelService.SINGLETON.getJScan2052Properties().getString("mainString"), getJMainControlPanel());
-		jTabbedPane.addTab(ModelService.SINGLETON.getJScan2052Properties().getString("freqLogString"), getJFreqLogPanel());
-	    jTabbedPane.addTab(ModelService.SINGLETON.getJScan2052Properties().getString("backupString"), getJBackupPanel());
-		jTabbedPane.addChangeListener(new ChangeListener() {
-			// This method is called whenever the selected tab changes
-			public void stateChanged(ChangeEvent evt) {
-				JTabbedPane pane = (JTabbedPane) evt.getSource();
-				// Get current tab
-				int sel = pane.getSelectedIndex();
-				
-				switch(sel) {
-					case FRONT_PANEL_PANE:
-						glass.setVisible(true);
-						setSize(570, 330);
-						pane.setSize(570, 330);
-						break;
-					case FREQ_LOG_PANE:
-						glass.setVisible(true);	
-						setSize(570, 550);
-						pane.setSize(570, 550);
-						break;
-					case BACKUP_PANEL_PANE:
-						glass.setVisible(false);
-						setSize(570, 550);
-						pane.setSize(570, 550);
-						break;
-				} // end of switch(event.getEventType())
-			}
-		});
-	}
-	return jTabbedPane;
-}
-
-/**
- * This method initializes jMainControlPanel	
- * 	
- * @return javax.swing.JPanel	
- */
-public JPanel getJMainControlPanel() {
-	if (jMainControlPanel == null) {
-		jMainControlPanel = new MainPanel();
-	}
-	return jMainControlPanel;
-}
-
-public JPanel getJFreqLogPanel() {
-	if (jFreqLogPanel == null) {
-		jFreqLogPanel = new FreqPanel();
-	}
-	return jFreqLogPanel;
-}
-
-public JPanel getJBackupPanel() {
-	if (jBackupPanel == null) {
-		jBackupPanel = new BackupPanel();
-	}
-	return jBackupPanel;
-}
-
-public static void main(String args[]) {
-	JScan2052 jsmw = new JScan2052();
-	glass = new LabelGlassPane(jsmw);
-	jsmw.setResizable(false);
-	jsmw.setGlassPane(glass);
-	jsmw.setVisible(true);
-	glass.setVisible(true);
-}
+    public static void main(String[] args) {
+        System.setProperty("apple.laf.useScreenMenuBar", "true");
+        System.setProperty("apple.awt.application.name", "JScan2052");
+        SwingUtilities.invokeLater(() -> {
+            try {
+                UIManager.setLookAndFeel(UIManager.getSystemLookAndFeelClassName());
+            } catch (ReflectiveOperationException | UnsupportedLookAndFeelException e) {
+                LOG.log(Level.WARNING, "System look and feel unavailable; using the default", e);
+            }
+            AppSettings settings = AppSettings.load(PREFS);
+            JScan2052 frame = new JScan2052(settings);
+            frame.setVisible(true);
+            frame.controller.connect(settings);
+        });
+    }
 }

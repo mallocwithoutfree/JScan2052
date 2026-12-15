@@ -1,151 +1,140 @@
+/*
+ * JScan2052 - Copyright (c) 2007-2026 mallocwithoutfree and contributors.
+ * Licensed under the GNU General Public License, version 2 or (at your option)
+ * any later version. See LICENSE.
+ */
 package net.sf.jscan2052.model.scan2052;
-//import gnu.io.SerialPort;
-//import gnu.io.SerialPortEvent;
-//import gnu.io.SerialPortEventListener;
-import javax.comm.*;
 
-import java.awt.Color;
-import java.io.BufferedReader;
-import java.io.InputStreamReader;
-import java.util.Calendar;
-import java.util.Date;
-import java.util.Locale;
-import java.util.ResourceBundle;
+import java.io.IOException;
+import java.time.Duration;
+import java.util.Objects;
+import java.util.Set;
+import java.util.concurrent.Executor;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Supplier;
 
-import javax.swing.JTextArea;
-
-import net.sf.jscan2052.model.ModelService;
-import net.sf.jscan2052.ui.UiManager;
+import net.sf.jscan2052.model.ActivityLog;
+import net.sf.jscan2052.model.MonitorMode;
+import net.sf.jscan2052.model.ScannerState;
 
 /**
- * trafficMonitor.java
- * JScan2052
+ * Reacts to squelch traffic. In {@link MonitorMode#MONITOR} it logs the
+ * channel that opened. In {@link MonitorMode#SEARCH} it captures the hit the
+ * way the 2007 version did: press E to store the search frequency in the
+ * scratch channel, read it back, clear the channel, and resume the search.
  *
- * Copyright (c) 2007 mallocwithoutfree.
- * 
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License
- * along with this program; if not, write to the Free Software
- * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
+ * <p>Events arrive on the link's reader thread. Follow-up commands run on the
+ * I/O executor (the same one the controller uses, so commands never
+ * interleave), and state changes are posted to the UI executor.
  */
- 
- // This should probably be a static class, since there can only be one event listener at a time.
+public final class TrafficMonitor implements ScannerEventListener {
 
-public class TrafficMonitor implements SerialPortEventListener {
+    /** Channel overwritten during search logging. Anything stored there is lost. */
+    public static final int SCRATCH_CHANNEL = 999;
 
-	private static  String result;
-	private static  boolean blnCurrentlySearching = false;
-	private static  Calendar currentTime=Calendar.getInstance();
-    private static Date currentDate1 = null;
-	private static ResourceBundle stringResbundle = ResourceBundle.getBundle ("JScan2052Strings", Locale.getDefault());
-	private String strPattern = "C\\d{3}\\s*F\\d{8}.*";
-	
-public void setSearchFlag(boolean srchFlag) {
-		blnCurrentlySearching = srchFlag;
-}
+    /** Bare acknowledgements that are not worth logging when they arrive late. */
+    private static final Set<String> ACKNOWLEDGEMENTS = Set.of("OK", "NG", "ERR", "ORER");
 
-public void monitorOn() {
-	SerialPort serialPort = ModelService.SINGLETON.getSerialPort().getSerialPort();
-	try {
-		serialPort.addEventListener(this);
-		serialPort.notifyOnDataAvailable(true);
-		//System.out.println("Added event listener");
-	} catch	(Exception e) {
-		System.err.println("Error setting event listener");
-		System.err.println(e.toString());
-	}
-}
+    private final Supplier<Device2052> device;
+    private final Executor io;
+    private final Executor ui;
+    private final ScannerState state;
+    private final ActivityLog log;
+    private final Duration settleDelay;
+    private final AtomicBoolean hitInProgress = new AtomicBoolean();
+    private volatile MonitorMode mode = MonitorMode.OFF;
 
-public void monitorOff() {
-	SerialPort serialPort = ModelService.SINGLETON.getSerialPort().getSerialPort();
-	try {
-		serialPort.removeEventListener();
-		blnCurrentlySearching = false;
-		//System.out.println("Removed event listener");
-	} catch	(Exception e) {
-		System.err.println("Error removing event listener");
-		System.err.println(e.toString());
-	}
-}
+    /**
+     * @param settleDelay pause after squelch opens before pressing E; the 2007
+     *                    code waited 150 ms
+     */
+    public TrafficMonitor(Supplier<Device2052> device, Executor io, Executor ui,
+                          ScannerState state, ActivityLog log, Duration settleDelay) {
+        this.device = Objects.requireNonNull(device, "device");
+        this.io = Objects.requireNonNull(io, "io");
+        this.ui = Objects.requireNonNull(ui, "ui");
+        this.state = Objects.requireNonNull(state, "state");
+        this.log = Objects.requireNonNull(log, "log");
+        this.settleDelay = Objects.requireNonNull(settleDelay, "settleDelay");
+    }
 
-public void serialEvent(SerialPortEvent event) {
-	SerialPort lSerialPort = (SerialPort)event.getSource();
-	switch(event.getEventType()) {
-		case SerialPortEvent.OE:
-		case SerialPortEvent.BI:
-		case SerialPortEvent.FE:
-		case SerialPortEvent.PE:
-		case SerialPortEvent.CD:
-		case SerialPortEvent.CTS:
-		case SerialPortEvent.DSR:
-		case SerialPortEvent.RI:
-		case SerialPortEvent.OUTPUT_BUFFER_EMPTY:
-			//System.out.println("Output buffer empty");
-			break;
-		case SerialPortEvent.DATA_AVAILABLE:
-			try {
-				BufferedReader bufRead = new BufferedReader(new InputStreamReader(lSerialPort.getInputStream()));
-				while (lSerialPort.getInputStream().available() != 0) {
-					result = bufRead.readLine();
-					if (result.equals("+")) {
-						currentDate1 = currentTime.getTime();
-						getTrafficLabel().setBackground(Color.red);
-						Thread.sleep(150);
-						
-						if (blnCurrentlySearching == true) {
-							ModelService.SINGLETON.getSerialPort().sendTextToPort("KEY04");
-							bufRead.readLine();
-							ModelService.SINGLETON.getSerialPort().sendTextToPort("MA" + stringResbundle.getString("emptyChannel"));
-							String tmpStr = bufRead.readLine();
-							if (tmpStr.matches(strPattern)) {
-								getPrintArea().append("Found active frequency: " + tmpStr.substring(6,10) + "." + tmpStr.substring(10,15) + " MHz\n");
-							}
-							ModelService.SINGLETON.getSerialPort().sendTextToPort("PM" + stringResbundle.getString("emptyChannel") + " 00000000");
-							bufRead.readLine();
-							ModelService.SINGLETON.getSerialPort().sendTextToPort("KEY09");
-							bufRead.readLine();
-							getPrintArea().setCaretPosition(getPrintArea().getDocument().getLength());
- 						} else {
-							ModelService.SINGLETON.getSerialPort().sendTextToPort("MA");
-							String tmpStr = bufRead.readLine();
-							getPrintArea().append("Channel " + tmpStr.substring(1,4) + ", Frequency " + tmpStr.substring(6,10) + "." + tmpStr.substring(10,15) + " MHz\n");
-							getPrintArea().setCaretPosition(getPrintArea().getDocument().getLength());
-						}
-					} else if (result.equals("-")) {
-						getTrafficLabel().setBackground(Color.white);
-					} else if (result.equals("NG")) {
-						getTrafficLabel().setBackground(Color.white);
-					} else if (result.equals("OK")) {
-						getTrafficLabel().setBackground(Color.white);
-					} else if (result.equals("ORER")) {
-						getTrafficLabel().setBackground(Color.white);
-					} else if (result.equals("ERR")) {
-						getTrafficLabel().setBackground(Color.white);
-					} else {
-						getPrintArea().append(result + "\n");
-					}
-					bufRead.close();
-				}					
-			} catch(Exception ioe) {};
-			break;
-	} // end of switch(event.getEventType())
-}
+    public MonitorMode mode() {
+        return mode;
+    }
 
-private JTextArea getTrafficLabel() {
-	return UiManager.SINGLETON.getTrafficLabel();
-}
+    /** Records the mode the scanner is now in. Call after the QUN/QUF command succeeded. */
+    public void setMode(MonitorMode newMode) {
+        mode = Objects.requireNonNull(newMode, "newMode");
+        ui.execute(() -> {
+            state.setMonitorMode(newMode);
+            if (newMode == MonitorMode.OFF) {
+                state.setTraffic(false);
+            }
+        });
+    }
 
-private JTextArea getPrintArea() {
-	return UiManager.SINGLETON.getPrintArea();
-}
+    @Override
+    public void squelchOpened() {
+        ui.execute(() -> state.setTraffic(true));
+        MonitorMode current = mode;
+        if (current != MonitorMode.OFF && hitInProgress.compareAndSet(false, true)) {
+            io.execute(() -> handleHit(current));
+        }
+    }
 
+    @Override
+    public void squelchClosed() {
+        ui.execute(() -> state.setTraffic(false));
+    }
+
+    @Override
+    public void unsolicitedLine(String line) {
+        if (!ACKNOWLEDGEMENTS.contains(line)) {
+            ui.execute(() -> log.append("Scanner: " + line));
+        }
+    }
+
+    @Override
+    public void connectionLost(IOException cause) {
+        mode = MonitorMode.OFF;
+        ui.execute(() -> {
+            state.setConnected(false);
+            state.setStatus("Connection lost: " + cause.getMessage());
+            state.setMonitorMode(MonitorMode.OFF);
+            state.setTraffic(false);
+            log.append("Connection lost: " + cause.getMessage());
+        });
+    }
+
+    private void handleHit(MonitorMode hitMode) {
+        try {
+            if (hitMode == MonitorMode.SEARCH) {
+                captureSearchHit();
+            } else {
+                ChannelRecord current = device.get().currentChannel();
+                ui.execute(() -> log.append(current.toString()));
+            }
+        } catch (IOException e) {
+            ui.execute(() -> log.append("Could not log transmission: " + e.getMessage()));
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        } finally {
+            hitInProgress.set(false);
+        }
+    }
+
+    private void captureSearchHit() throws IOException, InterruptedException {
+        Thread.sleep(settleDelay);
+        if (mode != MonitorMode.SEARCH) {
+            return;
+        }
+        Device2052 d = device.get();
+        d.press(Key.ENTER);
+        ChannelRecord found = d.goToChannel(SCRATCH_CHANNEL);
+        if (!found.isEmpty()) {
+            ui.execute(() -> log.append("Found active frequency: " + found.frequency()));
+        }
+        d.writeChannel(SCRATCH_CHANNEL, Frequency.NONE);
+        d.press(Key.SEARCH);
+    }
 }

@@ -1,143 +1,149 @@
+/*
+ * JScan2052 - Copyright (c) 2007-2026 mallocwithoutfree and contributors.
+ * Licensed under the GNU General Public License, version 2 or (at your option)
+ * any later version. See LICENSE.
+ */
 package net.sf.jscan2052.model.scan2052;
 
-//import gnu.io.CommPortIdentifier;
-//import gnu.io.PortInUseException;
-//import gnu.io.SerialPort;
-//import gnu.io.UnsupportedCommOperationException;
-import javax.comm.*;
-
-import java.io.BufferedReader;
 import java.io.IOException;
-import java.io.InputStream;
-import java.io.InputStreamReader;
-import java.io.OutputStream;
-import java.io.PrintStream;
-import java.util.Enumeration;
-import java.util.Locale;
-import java.util.ResourceBundle;
+import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
+import java.util.List;
+import java.util.Objects;
+import java.util.function.Consumer;
 
-import javax.swing.JOptionPane;
+import com.fazecast.jSerialComm.SerialPort;
+import com.fazecast.jSerialComm.SerialPortInvalidPortException;
 
 /**
- * JSerialPort.java
- * JScan2052
+ * {@link SerialLink} over a local serial port, using jSerialComm (replaces
+ * javax.comm / RXTX, which no longer exist for current macOS).
  *
- * Copyright (c) 2007 mallocwithoutfree.
- * 
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License
- * along with this program; if not, write to the Free Software
- * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
+ * <p>Line settings are fixed by the scanner (manual p.46): 8 data bits, no
+ * parity, 1 stop bit, no flow control, CR line terminator. Only the bit rate
+ * is configurable on the scanner, so it is the only parameter here.
  */
+public final class JSerialCommLink implements SerialLink {
 
-public class JSerialPort {
-    private OutputStream outputStream = null;
-    private InputStream inputStream = null;
-	private SerialPort serialPort = null;
-	private ResourceBundle resbundle = ResourceBundle.getBundle ("SerialPort", Locale.getDefault());
-	
-	private String result = null;
-	
-	private int intBaudRate = Integer.parseInt(resbundle.getString("baudRate"));
-	private int intParity = Integer.parseInt(resbundle.getString("parity"));
-	private int intDataBits = Integer.parseInt(resbundle.getString("dataBits"));
-	private int intStopBits = Integer.parseInt(resbundle.getString("stopBits"));
-	private int intFlowControl = Integer.parseInt(resbundle.getString("flowControl"));
+    /** Bit rates the PRO-2052 supports. */
+    public static final List<Integer> SUPPORTED_BAUD_RATES = List.of(2400, 4800, 9600, 19200);
 
-public JSerialPort (String strSerialPort) {
-	serialPort = getSerialPort(strSerialPort);
-	try {
-		inputStream = serialPort.getInputStream();
-		outputStream = serialPort.getOutputStream();
-	} catch (IOException ioe) {
-		ioe.printStackTrace();
-	}
-}
+    private static final int READ_TIMEOUT_MS = 200;
+    private static final byte[] TERMINATOR = {'\r'};
 
-public void sendTextToPort (String messageString) {
-	PrintStream printStream = new PrintStream(outputStream, true);
-	printStream.flush();
-	printStream.print(messageString);
-	printStream.print("\r");
-	printStream.flush();
-	printStream.close();
-}
+    private final String portPath;
+    private final int baudRate;
+    private final Object writeLock = new Object();
+    private SerialPort port;
+    private Thread reader;
+    private volatile boolean closed;
 
-public String readIncoming() {
-	try {
-		BufferedReader bufRead = new BufferedReader(new InputStreamReader(inputStream));
-		result = bufRead.readLine();
-		bufRead.close();
-	} catch (final IOException e) {
-		System.err.println("Can't read from input");
-	}
-	return result;
-}
+    public JSerialCommLink(String portPath, int baudRate) {
+        this.portPath = Objects.requireNonNull(portPath, "portPath");
+        if (!SUPPORTED_BAUD_RATES.contains(baudRate)) {
+            throw new IllegalArgumentException("Unsupported bit rate " + baudRate + "; use one of " + SUPPORTED_BAUD_RATES);
+        }
+        this.baudRate = baudRate;
+    }
 
-public SerialPort getSerialPort() {
-	return this.serialPort;
-}
+    /**
+     * Serial ports present now, by system path. On macOS, prefer the
+     * {@code /dev/cu.*} node: opening {@code /dev/tty.*} blocks until the
+     * device raises DCD, which USB adapters may never do.
+     */
+    public static List<String> availablePorts() {
+        return Arrays.stream(SerialPort.getCommPorts())
+                .map(SerialPort::getSystemPortPath)
+                .filter(path -> !path.startsWith("/dev/tty."))
+                .sorted()
+                .toList();
+    }
 
-private SerialPort getSerialPort(String defaultPort) {
-	if (serialPort == null) {
-		Enumeration	      portList;
-		CommPortIdentifier portId;
-		boolean portFound = false;
-		portList = CommPortIdentifier.getPortIdentifiers();
+    @Override
+    public void open(Consumer<String> lineSink, Consumer<IOException> failureSink) throws IOException {
+        Objects.requireNonNull(lineSink, "lineSink");
+        Objects.requireNonNull(failureSink, "failureSink");
+        if (port != null) {
+            throw new IllegalStateException("Link already opened");
+        }
+        SerialPort candidate;
+        try {
+            candidate = SerialPort.getCommPort(portPath);
+        } catch (SerialPortInvalidPortException e) {
+            throw new IOException("No serial port " + portPath, e);
+        }
+        candidate.setComPortParameters(baudRate, 8, SerialPort.ONE_STOP_BIT, SerialPort.NO_PARITY);
+        candidate.setFlowControl(SerialPort.FLOW_CONTROL_DISABLED);
+        candidate.setComPortTimeouts(SerialPort.TIMEOUT_READ_SEMI_BLOCKING, READ_TIMEOUT_MS, 0);
+        if (!candidate.openPort()) {
+            throw new IOException("Cannot open " + portPath + " (error " + candidate.getLastErrorCode()
+                    + "). Check the port exists and no other program is using it.");
+        }
+        port = candidate;
+        reader = Thread.ofPlatform()
+                .name("scanner-reader")
+                .daemon(true)
+                .start(() -> readLoop(lineSink, failureSink));
+    }
 
-		while (portList.hasMoreElements()) {
-			portId = (CommPortIdentifier) portList.nextElement();
-			//System.out.println(portId.getName());
-			if (portId.getPortType() == CommPortIdentifier.PORT_SERIAL) {
-				if (portId.getName().equals(defaultPort)) {
-					//System.out.println("Found port " + defaultPort);
-					portFound = true;
-					try {
-						serialPort = (SerialPort) portId.open("JScan2052", 2000);
-					} catch (PortInUseException e1) {
-						System.err.println("Can't open port.");
-						e1.printStackTrace();
-						JOptionPane.showMessageDialog(null, "Failed to open port. Please stop any application that may be using it.");
-						System.exit(255);
-					} 
-					try {
-						outputStream = new PrintStream(serialPort.getOutputStream(), true);
-					} catch (IOException e) {
-						System.err.println("Can't open output stream.");
-						e.printStackTrace();
-						System.exit(255);
-					}
-			
-					try {
-						inputStream = serialPort.getInputStream();
-					} catch (Exception e){
-						System.err.println("Can't open input stream.");
-						e.printStackTrace();
-						System.exit(255);
-					}
+    private void readLoop(Consumer<String> lineSink, Consumer<IOException> failureSink) {
+        LineAssembler assembler = new LineAssembler();
+        byte[] buffer = new byte[256];
+        while (!closed) {
+            int n = port.readBytes(buffer, buffer.length);
+            if (n < 0) {
+                if (!closed) {
+                    failureSink.accept(new IOException("Read failed on " + portPath
+                            + " (error " + port.getLastErrorCode() + "); was the cable unplugged?"));
+                }
+                return;
+            }
+            for (String line : assembler.feed(buffer, n)) {
+                lineSink.accept(line);
+            }
+        }
+    }
 
-					try {
-						serialPort.setSerialPortParams(intBaudRate, intDataBits, intStopBits, intParity);
-						serialPort.setFlowControlMode(intFlowControl);
-					} catch (UnsupportedCommOperationException e1) {}
+    @Override
+    public void writeLine(String line) throws IOException {
+        if (port == null || closed) {
+            throw new IOException("Port " + portPath + " is not open");
+        }
+        byte[] body = line.getBytes(StandardCharsets.US_ASCII);
+        synchronized (writeLock) {
+            writeFully(body);
+            writeFully(TERMINATOR);
+        }
+    }
 
-					if (!portFound) {
-						System.err.println("port " + defaultPort + " not found.");
-						System.exit(255);
-					}
-				}
-			}
-		}		
-	}
-	return serialPort;
-}
+    private void writeFully(byte[] bytes) throws IOException {
+        int written = port.writeBytes(bytes, bytes.length);
+        if (written != bytes.length) {
+            throw new IOException("Write to " + portPath + " failed (wrote " + written + " of " + bytes.length
+                    + " bytes, error " + port.getLastErrorCode() + ")");
+        }
+    }
+
+    @Override
+    public String describe() {
+        return portPath + " @ " + baudRate + " bps";
+    }
+
+    @Override
+    public void close() {
+        if (closed) {
+            return;
+        }
+        closed = true;
+        if (port != null) {
+            port.closePort();
+        }
+        if (reader != null) {
+            try {
+                reader.join(READ_TIMEOUT_MS * 5L);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        }
+    }
 }

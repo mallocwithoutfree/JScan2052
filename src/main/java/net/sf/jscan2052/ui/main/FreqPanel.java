@@ -1,294 +1,129 @@
+/*
+ * JScan2052 - Copyright (c) 2007-2026 mallocwithoutfree and contributors.
+ * Licensed under the GNU General Public License, version 2 or (at your option)
+ * any later version. See LICENSE.
+ */
 package net.sf.jscan2052.ui.main;
-import java.awt.Color;
-import java.awt.Container;
-import java.awt.Rectangle;
-import java.awt.event.ActionEvent;
-import java.awt.event.ActionListener;
 
+import java.awt.BorderLayout;
+import java.awt.Font;
+import java.awt.GridBagConstraints;
+import java.awt.GridBagLayout;
+import java.awt.Insets;
+
+import javax.swing.BorderFactory;
 import javax.swing.JButton;
 import javax.swing.JLabel;
-import javax.swing.JOptionPane;
+import javax.swing.JPanel;
 import javax.swing.JScrollPane;
 import javax.swing.JSpinner;
-import javax.swing.SpinnerModel;
+import javax.swing.JTextArea;
 import javax.swing.SpinnerNumberModel;
 
-import net.sf.jscan2052.ui.AbstractJScan2052Panel;
+import net.sf.jscan2052.controller.ScannerController;
+import net.sf.jscan2052.controller.ScannerController.SearchDirection;
+import net.sf.jscan2052.model.ActivityLog;
+import net.sf.jscan2052.model.MonitorMode;
+import net.sf.jscan2052.model.ScannerState;
+import net.sf.jscan2052.ui.Strings;
 
 /**
- * FreqPanel.java
- * JScan2052
- *
- * Copyright (c) 2007 mallocwithoutfree.
- * 
- * This program is free software; you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation; either version 2 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License
- * along with this program; if not, write to the Free Software
- * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
+ * Limit search with hit logging, and transmission monitoring. Both write to
+ * the activity log shown here.
  */
+final class FreqPanel extends JPanel {
 
-public class FreqPanel extends AbstractJScan2052Panel {
+    /** PRO-2052 coverage, whole MHz. */
+    private static final int MIN_MHZ = 29;
+    private static final int MAX_MHZ = 1300;
+    private static final int STEP_MHZ = 10;
 
-	private JButton downSearchButton = null;
-	private JButton upSearchButton = null;
-	private JButton monitorButton = null;
-	private JButton monitorOffButton = null;
-	private JButton stopSearchButton = null;
-	private JSpinner lowerLimitSpinner = null;
-	private JSpinner upperLimitSpinner = null;
-	private JScrollPane jScrollPane = null;
+    private final ScannerState state;
+    private final JSpinner upper = new JSpinner(new SpinnerNumberModel(470, MIN_MHZ, MAX_MHZ, STEP_MHZ));
+    private final JSpinner lower = new JSpinner(new SpinnerNumberModel(430, MIN_MHZ, MAX_MHZ, STEP_MHZ));
+    private final JButton searchUp = new JButton(Strings.get("searchUpString"));
+    private final JButton searchDown = new JButton(Strings.get("searchDownString"));
+    private final JButton stopSearch = new JButton(Strings.get("stopSearchString"));
+    private final JButton monitorOn = new JButton(Strings.get("monitorOnString"));
+    private final JButton monitorOff = new JButton(Strings.get("monitorOffString"));
 
-public FreqPanel() {
-	setLayout(null);
-	add(getLowerLimitSpinner(this));
-	add(getUpperLimitSpinner(this));
-	add(getUpSearchButton());
-	add(getDownSearchButton());
-	add(getTrafficLabel(), null);
-	add(getJScrollPane(), null);
-	add(getMonitorButton(), null);
-	add(getMonitorOffButton(), null);
-	add(getStopSearchButton(), null);
-}
+    FreqPanel(ScannerState state, ActivityLog log, ScannerController controller) {
+        super(new BorderLayout(0, 12));
+        this.state = state;
+        setBorder(BorderFactory.createEmptyBorder(12, 12, 12, 12));
 
-public JButton getDownSearchButton() {
-	if (downSearchButton == null) {
-			downSearchButton = new JButton("Search Down");
-			downSearchButton.setFont(getSmallRegularFont());
-			downSearchButton.setBounds(new Rectangle(205, 88, 75, 35));
-			
-			downSearchButton.addActionListener(new ActionListener() {
-				public void actionPerformed(ActionEvent e) {
-					String lowStr=lowerLimitSpinner.getValue().toString();
-					int lowerLimit=Integer.valueOf(lowStr).intValue();
-					String upStr=upperLimitSpinner.getValue().toString();
-					int upperLimit=Integer.valueOf(upStr).intValue();
-					
-					String padStr = "0000";
-					String spL = padStr + lowStr;
-					String spU = padStr + upStr;
-					boolean limitError = false;
-					
-					lowStr = spL.substring(spL.length() - 4, spL.length());
-					upStr = spU.substring(spU.length() - 4, spU.length());
+        searchUp.addActionListener(e -> controller.startSearch(SearchDirection.UP, mhz(lower), mhz(upper)));
+        searchDown.addActionListener(e -> controller.startSearch(SearchDirection.DOWN, mhz(lower), mhz(upper)));
+        stopSearch.addActionListener(e -> controller.stopSearch());
+        monitorOn.addActionListener(e -> controller.startMonitor());
+        monitorOff.addActionListener(e -> controller.stopMonitor());
 
-					getTrafficMonitor().monitorOff();
-					getTrafficLabel().setBackground(Color.white);
-					getDevice().setSquelchMonitorOff();
-					if (lowerLimit < upperLimit) {
-						getDevice().sendStringToDevice(getJScan2052Property("channelStatusCommand") + "999");
-						String returnString = getDevice().sendStringToDevice("LL" + lowStr + "0000");
-						if (returnString.matches("ERR")) {
-							JOptionPane.showMessageDialog(null, "Error in lower limit.\nCheck to make sure you haven't entered a frequency that the scanner is legally incapable of listening on.");
-							limitError = true;
-						}						
+        add(controls(), BorderLayout.NORTH);
+        add(logView(log), BorderLayout.CENTER);
 
-						returnString = getDevice().sendStringToDevice("LU" + upStr + "0000");
-						if (returnString.matches("ERR")) {
-							JOptionPane.showMessageDialog(null, "Error in upper limit.\nCheck to make sure you haven't entered a frequency that the scanner is legally incapable of listening on.");
-							limitError = true;
-						}
+        state.addListener(e -> refresh());
+        refresh();
+    }
 
-						if (limitError == false) {
-							getDevice().sendSearchCommand();
-							getDevice().sendLimitCommand();
-							getDevice().sendSearchCommand();
-							
-							getDevice().setSquelchMonitorOn();
-							getTrafficMonitor().setSearchFlag(true);
-							getTrafficMonitor().monitorOn();
-							monitorButton.setEnabled(false);
-							monitorOffButton.setEnabled(false);
-							stopSearchButton.setEnabled(true);
-						}
-					}
-				}
-			});
-	}
-	return downSearchButton;
-}
+    private JPanel controls() {
+        JPanel p = new JPanel(new GridBagLayout());
+        GridBagConstraints c = new GridBagConstraints();
+        c.insets = new Insets(2, 0, 2, 8);
+        c.anchor = GridBagConstraints.WEST;
+        c.fill = GridBagConstraints.HORIZONTAL;
 
-public JButton getUpSearchButton() {
-	if (upSearchButton == null) {
-			upSearchButton = new JButton("Search Up");
-			upSearchButton.setFont(getSmallRegularFont());
-			upSearchButton.setBounds(new Rectangle(205, 33, 75, 35));
-			
-			upSearchButton.addActionListener(new ActionListener() {
-				public void actionPerformed(ActionEvent e) {
-					String lowStr=lowerLimitSpinner.getValue().toString();
-					int lowerLimit=Integer.valueOf(lowStr).intValue();
-					String upStr=upperLimitSpinner.getValue().toString();
-					int upperLimit=Integer.valueOf(upStr).intValue();
-					
-					String padStr = "0000";
-					String spL = padStr + lowStr;
-					String spU = padStr + upStr;
-					boolean limitError = false;
-					
-					lowStr = spL.substring(spL.length() - 4, spL.length());
-					upStr = spU.substring(spU.length() - 4, spU.length());
+        c.gridy = 0;
+        c.gridx = 0;
+        p.add(new JLabel(Strings.get("upperLimitString")), c);
+        c.gridx = 1;
+        p.add(upper, c);
+        c.gridx = 2;
+        p.add(searchUp, c);
+        c.gridx = 4;
+        p.add(monitorOn, c);
 
-					getTrafficMonitor().monitorOff();
-					getTrafficLabel().setBackground(Color.white);
-					getDevice().setSquelchMonitorOff();
-					if (lowerLimit < upperLimit) {
-						getDevice().sendStringToDevice(getJScan2052Property("channelStatusCommand") + "999");
+        c.gridy = 1;
+        c.gridx = 0;
+        p.add(new JLabel(Strings.get("lowerLimitString")), c);
+        c.gridx = 1;
+        p.add(lower, c);
+        c.gridx = 2;
+        p.add(searchDown, c);
+        c.gridx = 3;
+        p.add(stopSearch, c);
+        c.gridx = 4;
+        p.add(monitorOff, c);
 
-						String returnString = getDevice().sendStringToDevice("LL" + lowStr + "0000");
-						if (returnString.matches("ERR")) {
-							JOptionPane.showMessageDialog(null, "Error in lower limit.\nCheck to make sure you haven't entered a frequency that the scanner is legally incapable of listening on.");
-							limitError = true;
-						}						
-						
-						returnString = getDevice().sendStringToDevice("LU" + upStr + "0000");
-						if (returnString.matches("ERR")) {
-							JOptionPane.showMessageDialog(null, "Error in upper limit.\nCheck to make sure you haven't entered a frequency that the scanner is legally incapable of listening on.");
-							limitError = true;
-						}
+        JPanel wrapper = new JPanel(new BorderLayout());
+        wrapper.add(p, BorderLayout.WEST);
+        return wrapper;
+    }
 
-						if (limitError == false) {
-							getDevice().sendSearchCommand();
-							getDevice().sendHoldCommand();
-							getDevice().sendSearchCommand();
-						
-							getDevice().setSquelchMonitorOn();
-							getTrafficMonitor().setSearchFlag(true);
-							getTrafficMonitor().monitorOn();
-							monitorButton.setEnabled(false);
-							monitorOffButton.setEnabled(false);
-							stopSearchButton.setEnabled(true);
-						}
-					}
-				}
-			});
-	}
-	return upSearchButton;
-}
+    private static JScrollPane logView(ActivityLog log) {
+        JTextArea area = new JTextArea(16, 60);
+        area.setEditable(false);
+        area.setFont(new Font(Font.MONOSPACED, Font.PLAIN, area.getFont().getSize()));
+        for (String entry : log.entries()) {
+            area.append(entry + "\n");
+        }
+        log.addListener(entry -> {
+            area.append(entry + "\n");
+            area.setCaretPosition(area.getDocument().getLength());
+        });
+        return new JScrollPane(area);
+    }
 
-public JButton getStopSearchButton() {
-	if (stopSearchButton == null) {
-			stopSearchButton = new JButton("Stop Search");
-			stopSearchButton.setFont(getSmallRegularFont());
-			stopSearchButton.setBounds(new Rectangle(300, 63, 80, 35));
-			stopSearchButton.setEnabled(false);
-			stopSearchButton.addActionListener(new ActionListener() {
-				public void actionPerformed(ActionEvent e) {
-					getTrafficMonitor().monitorOff();
-					getTrafficLabel().setBackground(Color.white);
-					getDevice().setSquelchMonitorOff();
-					getDevice().sendManualCommand();
-					getTrafficMonitor().setSearchFlag(false);
-					monitorButton.setEnabled(true);
-				}
-			});
-	}
-	return stopSearchButton;
-}
+    private static int mhz(JSpinner spinner) {
+        return ((Number) spinner.getValue()).intValue();
+    }
 
-public JSpinner getLowerLimitSpinner (Container c) {
-	if (lowerLimitSpinner == null) {
-		// Create a number spinner that only handles values in the range [0,100]
-		int min = 29;
-		int max = 1300;
-		int step = 10;
-		int initValue = 430;
-		
-		SpinnerModel model = new SpinnerNumberModel(initValue, min, max, step);
-		lowerLimitSpinner = new JSpinner(model);
-		JLabel l = new JLabel("Lower Search Limit (MHz)");
-		l.setBounds(new Rectangle(15, 70, 165, 25));
-		l.setLabelFor(lowerLimitSpinner);
-
-		c.add(l);
-		lowerLimitSpinner.setBounds(new Rectangle(15, 95, 175, 25));
-		c.add(lowerLimitSpinner);
-	}
-	return lowerLimitSpinner;
-	// SCANNER COMMAND FOR UPPER LIMIT SCAN IS LL########
-}
-
-public JSpinner getUpperLimitSpinner (Container c) {
-	if (upperLimitSpinner == null) {
-		// Create a number spinner that only handles values in the range [0,100]
-		int min = 29;
-		int max = 1300;
-		int step = 10;
-		int initValue = 470;
-		
-		SpinnerModel model = new SpinnerNumberModel(initValue, min, max, step);
-		upperLimitSpinner = new JSpinner(model);
-		JLabel l = new JLabel("Upper Search Limit (MHz)");
-		l.setBounds(new Rectangle(15, 0, 165, 55));
-		l.setLabelFor(upperLimitSpinner);
-
-		c.add(l);
-		upperLimitSpinner.setBounds(new Rectangle(15, 40, 175, 25));
-		c.add(upperLimitSpinner);
-	}
-	return upperLimitSpinner;
-	// SCANNER COMMAND FOR UPPER LIMIT SCAN IS LU########
-}
-
-private JButton getMonitorButton() {
-	if (monitorButton == null) {
-		monitorButton = new JButton();
-		monitorButton.setFont(getSmallRegularFont());
-		monitorButton.setText("Monitor On");
-		monitorButton.setBounds(new Rectangle(300, 150, 75, 25));
-		monitorButton.addActionListener(new ActionListener() {
-			public void actionPerformed(ActionEvent e) {
-				upSearchButton.setEnabled(false);
-				downSearchButton.setEnabled(false);
-				monitorOffButton.setEnabled(true);
-				monitorButton.setEnabled(false);
-				getDevice().setSquelchMonitorOn();
-				getTrafficMonitor().monitorOn();
-				getTrafficMonitor().setSearchFlag(false);
-			}
-		});
-	}
-	return monitorButton;
-}
-
-private JButton getMonitorOffButton() {
-	if (monitorOffButton == null) {
-		monitorOffButton = new JButton();
-		monitorOffButton.setFont(getSmallRegularFont());
-		monitorOffButton.setText("Monitor Off");
-		monitorOffButton.setEnabled(false);
-		monitorOffButton.setBounds(new Rectangle(380, 150, 75, 25));
-		monitorOffButton.addActionListener(new ActionListener() {
-			public void actionPerformed(ActionEvent e) {
-				getTrafficLabel().setBackground(Color.white);
-				upSearchButton.setEnabled(true);
-				downSearchButton.setEnabled(true);
-				monitorOffButton.setEnabled(false);
-				monitorButton.setEnabled(true);
-				getTrafficMonitor().monitorOff();
-				getTrafficMonitor().setSearchFlag(false);
-				getDevice().setSquelchMonitorOff();
-			}
-		});
-	}
-	return monitorOffButton;
-}
-
-public JScrollPane getJScrollPane() {
-	if (jScrollPane == null) {
-		jScrollPane = new JScrollPane(getPrintArea());
-		jScrollPane.setBounds(new Rectangle(15, 180, 520, 270));
-	}
-	return jScrollPane;
-}
-
+    private void refresh() {
+        boolean ready = state.isConnected() && !state.isBusy();
+        MonitorMode mode = state.getMonitorMode();
+        searchUp.setEnabled(ready && mode == MonitorMode.OFF);
+        searchDown.setEnabled(ready && mode == MonitorMode.OFF);
+        monitorOn.setEnabled(ready && mode == MonitorMode.OFF);
+        stopSearch.setEnabled(ready && mode == MonitorMode.SEARCH);
+        monitorOff.setEnabled(ready && mode == MonitorMode.MONITOR);
+    }
 }
