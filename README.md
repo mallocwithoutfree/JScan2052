@@ -55,6 +55,10 @@ Search logging uses channel 999 as scratch space and overwrites it.
 
 The protocol has no request ids. After a command times out, the next command waits one more timeout (1.5 s) so a late reply is discarded rather than taken as its answer; a reply later than that can still be misattributed.
 
+## License
+
+GNU General Public License, version 2 or (at your option) any later version. See `LICENSE`.
+
 ## Screenshots
 
 ### Front Panel
